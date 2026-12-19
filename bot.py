@@ -1,5 +1,6 @@
 import os
 import re
+import sys
 import json
 import subprocess
 import requests
@@ -72,6 +73,69 @@ Return ONLY a valid JSON object (no extra text) with keys:
         last_err = f"{model_id}: {resp.status_code} {resp.text}"
     raise RuntimeError(f"Groq failed: {last_err}")
 
+def format_vtt_time(sec):
+    h = int(sec // 3600)
+    m = int((sec % 3600) // 60)
+    s = sec % 60
+    return f"{h:02d}:{m:02d}:{s:06.3f}"
+
+def create_tts_and_subs(script, lang):
+    voice = "ru-RU-DmitryNeural" if lang == "ru" else "en-US-ChristopherNeural"
+    res = subprocess.run(
+        [
+            "edge-tts",
+            "--voice", voice,
+            "--text", script,
+            "--write-media", "voice.mp3",
+            "--write-subtitles", "subs.vtt",
+        ],
+        check=False,
+    )
+    if (
+        res.returncode == 0
+        and os.path.exists("voice.mp3")
+        and os.path.getsize("voice.mp3") > 1000
+        and os.path.exists("subs.vtt")
+    ):
+        return
+
+    print("Edge-TTS blocked on cloud IP, switching to Google TTS...")
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "gTTS"], check=True)
+    from gtts import gTTS
+
+    tts = gTTS(text=script, lang="ru" if lang == "ru" else "en", slow=False)
+    tts.save("voice.mp3")
+
+    dur_out = subprocess.check_output(
+        [
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            "voice.mp3",
+        ]
+    ).decode().strip()
+    total_dur = float(dur_out)
+
+    words = script.split()
+    chunks = []
+    cur = []
+    for w in words:
+        cur.append(w)
+        if len(" ".join(cur)) >= 36 or w.endswith((".", "!", "?", "—", ":")):
+            chunks.append(" ".join(cur))
+            cur = []
+    if cur:
+        chunks.append(" ".join(cur))
+
+    total_chars = sum(len(c) for c in chunks) or 1
+    t = 0.0
+    with open("subs.vtt", "w", encoding="utf-8") as f:
+        f.write("WEBVTT\n\n")
+        for idx, ch in enumerate(chunks, 1):
+            dt = total_dur * (len(ch) / total_chars)
+            f.write(f"{idx}\n{format_vtt_time(t)} --> {format_vtt_time(t + dt)}\n{ch}\n\n")
+            t += dt
+
 def download_videos(keywords):
     os.makedirs("clips", exist_ok=True)
     paths = []
@@ -111,24 +175,14 @@ def download_videos(keywords):
 
 def build_video():
     data = generate_script(TOPIC, LANG)
-    script = data["script"].strip()
+    script = re.sub(r"\s+", " ", data["script"]).strip()
     title = data.get("title", TOPIC)
     keywords = data.get("keywords") or ["space", "ocean", "city", "technology"]
 
     with open("metadata.txt", "w", encoding="utf-8") as f:
         f.write(f"TITLE:\n{title}\n\nSCRIPT:\n{script}\n")
 
-    voice = "ru-RU-DmitryNeural" if LANG == "ru" else "en-US-ChristopherNeural"
-    subprocess.run(
-        [
-            "edge-tts",
-            "--voice", voice,
-            "--text", script,
-            "--write-media", "voice.mp3",
-            "--write-subtitles", "subs.vtt",
-        ],
-        check=True,
-    )
+    create_tts_and_subs(script, LANG)
 
     dur_out = subprocess.check_output(
         [
