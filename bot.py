@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import subprocess
 import requests
@@ -8,13 +9,31 @@ PIXABAY_API_KEY = os.environ["PIXABAY_API_KEY"]
 TOPIC = os.environ.get("VIDEO_TOPIC") or "Удивительные факты о психологии человека"
 LANG = os.environ.get("VIDEO_LANG") or "ru"
 
-GROQ_ENDPOINT = "".join([
-    "ht", "tps:/", "/api.", "groq", ".com", "/openai/v1/chat/completions"
-])
-PIXABAY_ENDPOINT = "".join([
-    "ht", "tps:/", "/pixabay", ".com", "/api/videos/"
-])
+GROQ_BASE = "".join(["ht", "tps:/", "/api.", "groq", ".com", "/openai/v1"])
+PIXABAY_ENDPOINT = "".join(["ht", "tps:/", "/pixabay", ".com", "/api/videos/"])
 
+def get_working_models():
+    preferred = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
+    try:
+        r = requests.get(
+            f"{GROQ_BASE}/models",
+            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+            timeout=15,
+        )
+        if r.status_code == 200:
+            available = [
+                m["id"] for m in r.json().get("data", [])
+                if "whisper" not in m["id"] and "guard" not in m["id"] and "orpheus" not in m["id"]
+            ]
+            ordered = [m for m in preferred if m in available]
+            for m in available:
+                if m not in ordered:
+                    ordered.append(m)
+            if ordered:
+                return ordered
+    except Exception:
+        pass
+    return preferred
 
 def generate_script(topic, lang):
     lang_instruction = (
@@ -25,28 +44,33 @@ def generate_script(topic, lang):
     prompt = f"""You are a viral YouTube Shorts & Instagram Reels creator.
 Topic: {topic}
 {lang_instruction}
-Return ONLY valid JSON with keys:
+Return ONLY a valid JSON object (no extra text) with keys:
 - "title": catchy short title with 3 hashtags
 - "script": engaging 35-45 second narration text (plain spoken text only, no stage directions, no emojis, no markdown)
 - "keywords": list of 4 short English search queries (1-2 words each) for finding background stock videos on Pixabay."""
 
-    resp = requests.post(
-        GROQ_ENDPOINT,
-        headers={
-            "Authorization": f"Bearer {GROQ_API_KEY}",
-            "Content-Type": "application/json",
-        },
-        json={
-            "model": "llama-3.3-70b-versatile",
-            "messages": [{"role": "user", "content": prompt}],
-            "response_format": {"type": "json_object"},
-            "temperature": 0.7,
-        },
-        timeout=30,
-    )
-    resp.raise_for_status()
-    return json.loads(resp.json()["choices"][0]["message"]["content"])
-
+    last_err = None
+    for model_id in get_working_models():
+        resp = requests.post(
+            f"{GROQ_BASE}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {GROQ_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": model_id,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.7,
+            },
+            timeout=30,
+        )
+        if resp.status_code == 200:
+            content = resp.json()["choices"][0]["message"]["content"]
+            match = re.search(r"\{.*\}", content, re.DOTALL)
+            if match:
+                return json.loads(match.group(0))
+        last_err = f"{model_id}: {resp.status_code} {resp.text}"
+    raise RuntimeError(f"Groq failed: {last_err}")
 
 def download_videos(keywords):
     os.makedirs("clips", exist_ok=True)
@@ -84,7 +108,6 @@ def download_videos(keywords):
     if not paths:
         raise RuntimeError("No videos downloaded from Pixabay")
     return paths
-
 
 def build_video():
     data = generate_script(TOPIC, LANG)
@@ -156,7 +179,6 @@ def build_video():
         check=True,
     )
     print("DONE! Video created: final_short.mp4")
-
 
 if __name__ == "__main__":
     build_video()
