@@ -13,6 +13,11 @@ LANG = os.environ.get("VIDEO_LANG") or "ru"
 GROQ_BASE = "".join(["ht", "tps:/", "/api.", "groq", ".com", "/openai/v1"])
 PIXABAY_ENDPOINT = "".join(["ht", "tps:/", "/pixabay", ".com", "/api/videos/"])
 
+def ensure_ffmpeg():
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "static-ffmpeg"], check=True)
+    import static_ffmpeg
+    static_ffmpeg.add_paths()
+
 def get_working_models():
     preferred = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
     try:
@@ -91,20 +96,16 @@ def create_tts_and_subs(script, lang):
         ],
         check=False,
     )
-    if (
+    if not (
         res.returncode == 0
         and os.path.exists("voice.mp3")
         and os.path.getsize("voice.mp3") > 1000
         and os.path.exists("subs.vtt")
     ):
-        return
-
-    print("Edge-TTS blocked on cloud IP, switching to Google TTS...")
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "gTTS"], check=True)
-    from gtts import gTTS
-
-    tts = gTTS(text=script, lang="ru" if lang == "ru" else "en", slow=False)
-    tts.save("voice.mp3")
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "gTTS"], check=True)
+        from gtts import gTTS
+        tts = gTTS(text=script, lang="ru" if lang == "ru" else "en", slow=False)
+        tts.save("voice.mp3")
 
     dur_out = subprocess.check_output(
         [
@@ -116,25 +117,26 @@ def create_tts_and_subs(script, lang):
     ).decode().strip()
     total_dur = float(dur_out)
 
-    words = script.split()
-    chunks = []
-    cur = []
-    for w in words:
-        cur.append(w)
-        if len(" ".join(cur)) >= 36 or w.endswith((".", "!", "?", "—", ":")):
+    if not os.path.exists("subs.vtt") or os.path.getsize("subs.vtt") < 20:
+        words = script.split()
+        chunks, cur = [], []
+        for w in words:
+            cur.append(w)
+            if len(" ".join(cur)) >= 36 or w.endswith((".", "!", "?", "—", ":")):
+                chunks.append(" ".join(cur))
+                cur = []
+        if cur:
             chunks.append(" ".join(cur))
-            cur = []
-    if cur:
-        chunks.append(" ".join(cur))
+        total_chars = sum(len(c) for c in chunks) or 1
+        t = 0.0
+        with open("subs.vtt", "w", encoding="utf-8") as f:
+            f.write("WEBVTT\n\n")
+            for idx, ch in enumerate(chunks, 1):
+                dt = total_dur * (len(ch) / total_chars)
+                f.write(f"{idx}\n{format_vtt_time(t)} --> {format_vtt_time(t + dt)}\n{ch}\n\n")
+                t += dt
 
-    total_chars = sum(len(c) for c in chunks) or 1
-    t = 0.0
-    with open("subs.vtt", "w", encoding="utf-8") as f:
-        f.write("WEBVTT\n\n")
-        for idx, ch in enumerate(chunks, 1):
-            dt = total_dur * (len(ch) / total_chars)
-            f.write(f"{idx}\n{format_vtt_time(t)} --> {format_vtt_time(t + dt)}\n{ch}\n\n")
-            t += dt
+    return total_dur
 
 def download_videos(keywords):
     os.makedirs("clips", exist_ok=True)
@@ -174,6 +176,7 @@ def download_videos(keywords):
     return paths
 
 def build_video():
+    ensure_ffmpeg()
     data = generate_script(TOPIC, LANG)
     script = re.sub(r"\s+", " ", data["script"]).strip()
     title = data.get("title", TOPIC)
@@ -182,18 +185,7 @@ def build_video():
     with open("metadata.txt", "w", encoding="utf-8") as f:
         f.write(f"TITLE:\n{title}\n\nSCRIPT:\n{script}\n")
 
-    create_tts_and_subs(script, LANG)
-
-    dur_out = subprocess.check_output(
-        [
-            "ffprobe", "-v", "error",
-            "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            "voice.mp3",
-        ]
-    ).decode().strip()
-    total_dur = float(dur_out) + 0.5
-
+    total_dur = create_tts_and_subs(script, LANG) + 0.5
     clips = download_videos(keywords)
     part_dur = total_dur / len(clips)
 
@@ -222,7 +214,7 @@ def build_video():
     )
 
     style = "FontSize=15,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=65"
-    subprocess.run(
+    sub_res = subprocess.run(
         [
             "ffmpeg", "-y", "-i", "bg.mp4", "-i", "voice.mp3",
             "-vf", f"subtitles=subs.vtt:force_style='{style}'",
@@ -230,8 +222,17 @@ def build_video():
             "-c:a", "aac", "-b:a", "192k",
             "-shortest", "final_short.mp4",
         ],
-        check=True,
+        check=False,
     )
+    if sub_res.returncode != 0:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-i", "bg.mp4", "-i", "voice.mp3",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                "-shortest", "final_short.mp4",
+            ],
+            check=True,
+        )
     print("DONE! Video created: final_short.mp4")
 
 if __name__ == "__main__":
