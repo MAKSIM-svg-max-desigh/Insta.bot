@@ -9,14 +9,13 @@ import requests
 
 GROQ_API_KEY = os.environ["GROQ_API_KEY"]
 PIXABAY_API_KEY = os.environ["PIXABAY_API_KEY"]
-ELEVENLABS_API_KEY = os.environ.get("ELEVENLABS_API_KEY", "").strip()
 TOPIC = os.environ.get("VIDEO_TOPIC") or "Как выжить ночью в зимнем лесу без спичек"
 LANG = os.environ.get("VIDEO_LANG") or "ru"
 
 GROQ_BASE = "".join(["ht", "tps:/", "/api.", "groq", ".com", "/openai/v1"])
 PIXABAY_ENDPOINT = "".join(["ht", "tps:/", "/pixabay", ".com", "/api/videos/"])
 POLLINATIONS_BASE = "".join(["ht", "tps:/", "/image.", "pollinations", ".ai/prompt/"])
-ELEVEN_URL = "".join(["ht", "tps:/", "/api.", "elevenlabs", ".io/v1/text-to-speech/pNInz6obpgDQGcFmaJgB"])
+TORCH_CPU_URL = "".join(["ht", "tps:/", "/download.", "pytorch", ".org/whl/cpu"])
 
 def ensure_ffmpeg():
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "static-ffmpeg"], check=True)
@@ -85,33 +84,9 @@ Return ONLY a valid JSON object (no extra text) with keys:
     raise RuntimeError(f"Groq failed: {last_err}")
 
 def create_voice(script, lang):
-    if ELEVENLABS_API_KEY:
-        try:
-            r = requests.post(
-                ELEVEN_URL,
-                headers={
-                    "xi-api-key": ELEVENLABS_API_KEY,
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "text": script,
-                    "model_id": "eleven_multilingual_v2",
-                    "voice_settings": {"stability": 0.45, "similarity_boost": 0.8, "style": 0.35},
-                },
-                timeout=45,
-            )
-            if r.status_code == 200 and len(r.content) > 2000:
-                with open("voice.mp3", "wb") as f:
-                    f.write(r.content)
-                print("Voice generated via ElevenLabs!")
-                return
-        except Exception as e:
-            print("ElevenLabs fallback:", e)
-
     print("Generating expressive neural voice via Silero TTS...")
     subprocess.run(
-        [sys.executable, "-m", "pip", "install", "-q", "torch", "--index-url",
-         "".join(["ht", "tps:/", "/download.", "pytorch", ".org/whl/cpu"])],
+        [sys.executable, "-m", "pip", "install", "-q", "omegaconf", "numpy", "torch", "--index-url", TORCH_CPU_URL],
         check=True,
     )
     import torch
