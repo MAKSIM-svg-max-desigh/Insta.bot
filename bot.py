@@ -84,56 +84,65 @@ Return ONLY a valid JSON object (no extra text) with keys:
     raise RuntimeError(f"Groq failed: {last_err}")
 
 def create_voice(script, lang):
-    print("Generating expressive neural voice via Silero TTS...")
-    subprocess.run(
-        [sys.executable, "-m", "pip", "install", "-q", "omegaconf", "numpy", "torch", "--index-url", TORCH_CPU_URL],
-        check=True,
-    )
-    import torch
-    import numpy as np
+    try:
+        print("Generating expressive neural voice via Silero TTS...")
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "-q", "omegaconf", "numpy", "torch", "--extra-index-url", TORCH_CPU_URL],
+            check=True,
+        )
+        import torch
+        import numpy as np
 
-    lang_code = "ru" if lang == "ru" else "en"
-    speaker_model = "v4_ru" if lang == "ru" else "v3_en"
-    speaker_name = "aidar" if lang == "ru" else "en_0"
+        lang_code = "ru" if lang == "ru" else "en"
+        speaker_model = "v4_ru" if lang == "ru" else "v3_en"
+        speaker_name = "aidar" if lang == "ru" else "en_0"
 
-    model, _ = torch.hub.load(
-        repo_or_dir="snakers4/silero-models",
-        model="silero_tts",
-        language=lang_code,
-        speaker=speaker_model,
-        trust_repo=True,
-    )
-    model.to(torch.device("cpu"))
+        model, _ = torch.hub.load(
+            repo_or_dir="snakers4/silero-models",
+            model="silero_tts",
+            language=lang_code,
+            speaker=speaker_model,
+            trust_repo=True,
+        )
+        model.to(torch.device("cpu"))
 
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", script) if s.strip()]
-    chunks, buf = [], ""
-    for s in sentences:
-        if len(buf) + len(s) < 600:
-            buf = (buf + " " + s).strip()
-        else:
-            if buf:
-                chunks.append(buf)
-            buf = s
-    if buf:
-        chunks.append(buf)
+        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", script) if s.strip()]
+        chunks, buf = [], ""
+        for s in sentences:
+            if len(buf) + len(s) < 600:
+                buf = (buf + " " + s).strip()
+            else:
+                if buf:
+                    chunks.append(buf)
+                buf = s
+        if buf:
+            chunks.append(buf)
 
-    audio_parts = []
-    for ch in chunks:
-        wav_tensor = model.apply_tts(text=ch, speaker=speaker_name, sample_rate=48000)
-        audio_parts.append(wav_tensor.numpy())
+        audio_parts = []
+        for ch in chunks:
+            wav_tensor = model.apply_tts(text=ch, speaker=speaker_name, sample_rate=48000)
+            audio_parts.append(wav_tensor.numpy())
 
-    full_audio = np.concatenate(audio_parts)
-    pcm = np.int16(np.clip(full_audio, -1.0, 1.0) * 32767)
-    with wave.open("raw_voice.wav", "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(48000)
-        wf.writeframes(pcm.tobytes())
+        full_audio = np.concatenate(audio_parts)
+        pcm = np.int16(np.clip(full_audio, -1.0, 1.0) * 32767)
+        with wave.open("raw_voice.wav", "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(48000)
+            wf.writeframes(pcm.tobytes())
 
-    subprocess.run(
-        ["ffmpeg", "-y", "-i", "raw_voice.wav", "-filter:a", "atempo=1.08", "-b:a", "192k", "voice.mp3"],
-        check=True,
-    )
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", "raw_voice.wav", "-filter:a", "atempo=1.08", "-b:a", "192k", "voice.mp3"],
+            check=True,
+        )
+        return
+    except Exception as e:
+        print("Silero TTS fallback:", e)
+
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "gTTS"], check=True)
+    from gtts import gTTS
+    tts = gTTS(text=script, lang="ru" if lang == "ru" else "en", slow=False)
+    tts.save("voice.mp3")
 
 def format_vtt_time(sec):
     h = int(sec // 3600)
