@@ -1,328 +1,250 @@
-import os
-import re
-import sys
+import asyncio
 import json
-import wave
-import urllib.parse
+import os
 import subprocess
+import time
+import urllib.parse
+import edge_tts
 import requests
 
-GROQ_API_KEY = os.environ["GROQ_API_KEY"]
-PIXABAY_API_KEY = os.environ["PIXABAY_API_KEY"]
-TOPIC = os.environ.get("VIDEO_TOPIC") or "Как выжить ночью в зимнем лесу и не замёрзнуть"
-LANG = os.environ.get("VIDEO_LANG") or "ru"
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 
-GROQ_BASE = "".join(["ht", "tps:/", "/api.", "groq", ".com", "/openai/v1"])
-PIXABAY_ENDPOINT = "".join(["ht", "tps:/", "/pixabay", ".com", "/api/videos/"])
-POLLINATIONS_BASE = "".join(["ht", "tps:/", "/image.", "pollinations", ".ai/prompt/"])
-TORCH_CPU_URL = "".join(["ht", "tps:/", "/download.", "pytorch", ".org/whl/cpu"])
+PROMPT = """
+Придумай сценарий для вертикального YouTube Shorts (45-60 секунд) в стиле интерактивного мультяшного сериала от 2-го лица («Ты...»).
+Структура:
+1. Шокирующее начало («Ты только что...»).
+2. Две абсурдные проблемы с деньгами или ситуацией.
+3. Внезапное сообщение или звонок, который всё усложняет.
+4. Жёсткий лимит времени и выбор в конце: «Пиши в комментариях: [Вариант 1] или [Вариант 2]. Как решит большинство — так и будет во второй части».
 
-def ensure_tools():
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "edge-tts", "static-ffmpeg"], check=True)
-    import static_ffmpeg
-    static_ffmpeg.add_paths()
+Верни ответ СТРОГО в формате JSON без markdown-обёрток:
+{
+  "scenes": [
+    {
+      "text": "Текст озвучки для сцены (2-3 коротких предложения на русском).",
+      "image_prompt": "2D flat vector cartoon animation style, clean lines, expressive character, описание сцены на английском"
+    }
+  ]
+}
+Сделай ровно 5 сцен. Поле text пиши на русском языке, поле image_prompt — на английском.
+"""
 
-def get_working_models():
-    preferred = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b"]
-    try:
-        r = requests.get(
-            f"{GROQ_BASE}/models",
-            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
-            timeout=15,
-        )
-        if r.status_code == 200:
-            available = [
-                m["id"] for m in r.json().get("data", [])
-                if "whisper" not in m["id"] and "guard" not in m["id"] and "orpheus" not in m["id"]
-            ]
-            ordered = [m for m in preferred if m in available]
-            for m in available:
-                if m not in ordered:
-                    ordered.append(m)
-            if ordered:
-                return ordered
-    except Exception:
-        pass
-    return preferred
 
-def generate_script(topic, lang):
-    lang_instruction = (
-        "Write in Russian in the exact fast-paced storytelling style of the YouTube Shorts channel 'Записки Серёги'."
-        if lang == "ru"
-        else "Write in English in a fast-paced 3D animated survival/science Shorts style."
-    )
-    prompt = f"""You are a viral YouTube Shorts creator making 3D animated survival & science stories about a recurring character named Серёга (Serega).
-Topic: {topic}
-{lang_instruction}
+def generate_script():
+    if not GROQ_API_KEY:
+        raise RuntimeError("Не задан секрет GROQ_API_KEY в настройках репозитория.")
 
-Follow this exact narrative structure:
-1. HOOK (first 2 sentences): Address the viewer directly ("Если ты..."), state the danger and a tight time limit, then introduce Серёга.
-2. STEP-BY-STEP SURVIVAL / SCIENCE LOOP: Describe 4-5 concrete actions Серёга takes. For EVERY action, explain the simple physics, biology, or engineering reason why it works or why a common mistake is dangerous.
-3. TWIST & PUNCHLINE: Resolve the crisis at dawn/end and finish with one witty, ironic closing sentence about Серёга.
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": "llama-3.3-70b-versatile",
+        "messages": [{"role": "user", "content": PROMPT}],
+        "response_format": {"type": "json_object"},
+        "temperature": 0.85,
+    }
+    resp = requests.post(GROQ_URL, headers=headers, json=payload, timeout=60)
+    if not resp.ok:
+        raise RuntimeError(f"Ошибка Groq API ({resp.status_code}): {resp.text}")
 
-Return ONLY a valid JSON object with keys:
-- "title": catchy short title with 3 hashtags
-- "script": energetic 45-55 second narration text (110-140 words, plain spoken words only, no emojis, no markdown, write all numbers as words so TTS reads them naturally)
-- "scenes": list of 8 detailed English image prompts for 3D stylized cartoon animation scenes matching each stage of the story. Every prompt MUST feature the exact same character design: "3D stylized cartoon young man wearing a brown knit beanie hat, yellow puffer jacket, black sweatpants with white side stripes, brown boots, and a dark backpack", vertical 9:16 framing, dramatic cinematic lighting.
-- "keywords": list of 4 short English backup video search queries."""
+    content = resp.json()["choices"][0]["message"]["content"]
+    scenes = json.loads(content).get("scenes", [])
+    if not scenes:
+        raise RuntimeError("Groq вернул пустой список сцен.")
+    return scenes[:5]
 
-    last_err = None
-    for model_id in get_working_models():
-        resp = requests.post(
-            f"{GROQ_BASE}/chat/completions",
-            headers={
-                "Authorization": f"Bearer {GROQ_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": model_id,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.75,
-            },
-            timeout=35,
-        )
-        if resp.status_code == 200:
-            content = resp.json()["choices"][0]["message"]["content"]
-            match = re.search(r"\{.*\}", content, re.DOTALL)
-            if match:
-                return json.loads(match.group(0))
-        last_err = f"{model_id}: {resp.status_code} {resp.text}"
-    raise RuntimeError(f"Groq failed: {last_err}")
 
-def create_voice(script, lang):
-    voice = "ru-RU-DmitryNeural" if lang == "ru" else "en-US-ChristopherNeural"
-    res = subprocess.run(
-        [
-            "edge-tts",
-            "--voice", voice,
-            "--rate=+12%",
-            "--text", script,
-            "--write-media", "voice.mp3",
-        ],
-        check=False,
-    )
-    if res.returncode == 0 and os.path.exists("voice.mp3") and os.path.getsize("voice.mp3") > 2000:
-        print("Voice generated via Edge-TTS DmitryNeural!")
-        return
+def download_image(prompt, filename):
+    encoded = urllib.parse.quote(prompt)
+    url = f"https://image.pollinations.ai/prompt/{encoded}?width=576&height=1024&nologo=true&seed={int(time.time())}"
+    headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
 
-    print("Using Silero TTS v5 neural voice...")
-    subprocess.run(
-        [sys.executable, "-m", "pip", "install", "-q", "omegaconf", "numpy", "torch", "--extra-index-url", TORCH_CPU_URL],
-        check=True,
-    )
-    import torch
-    import numpy as np
-
-    lang_code = "ru" if lang == "ru" else "en"
-    speaker_model = "v5_ru" if lang == "ru" else "v3_en"
-    speaker_name = "aidar" if lang == "ru" else "en_0"
-
-    model, _ = torch.hub.load(
-        repo_or_dir="snakers4/silero-models",
-        model="silero_tts",
-        language=lang_code,
-        speaker=speaker_model,
-        trust_repo=True,
-    )
-    model.to(torch.device("cpu"))
-
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", script) if s.strip()]
-    chunks, buf = [], ""
-    for s in sentences:
-        if len(buf) + len(s) < 550:
-            buf = (buf + " " + s).strip()
-        else:
-            if buf:
-                chunks.append(buf)
-            buf = s
-    if buf:
-        chunks.append(buf)
-
-    audio_parts = []
-    for ch in chunks:
-        if lang == "ru":
-            wav_tensor = model.apply_tts(
-                text=ch, speaker=speaker_name, sample_rate=48000,
-                put_accent=True, put_yo=True, put_stress_homo=True, put_yo_homo=True
-            )
-        else:
-            wav_tensor = model.apply_tts(text=ch, speaker=speaker_name, sample_rate=48000)
-        audio_parts.append(wav_tensor.numpy())
-
-    full_audio = np.concatenate(audio_parts)
-    pcm = np.int16(np.clip(full_audio, -1.0, 1.0) * 32767)
-    with wave.open("raw_voice.wav", "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(48000)
-        wf.writeframes(pcm.tobytes())
-
-    subprocess.run(
-        ["ffmpeg", "-y", "-i", "raw_voice.wav", "-filter:a", "atempo=1.10", "-b:a", "192k", "voice.mp3"],
-        check=True,
-    )
-
-def format_vtt_time(sec):
-    h = int(sec // 3600)
-    m = int((sec % 3600) // 60)
-    s = sec % 60
-    return f"{h:02d}:{m:02d}:{s:06.3f}"
-
-def create_center_subs(script, total_dur):
-    words = script.upper().split()
-    chunks = []
-    for i in range(0, len(words), 3):
-        chunks.append(" ".join(words[i:i + 3]))
-
-    total_chars = sum(len(c) for c in chunks) or 1
-    t = 0.0
-    with open("subs.vtt", "w", encoding="utf-8") as f:
-        f.write("WEBVTT\n\n")
-        for idx, ch in enumerate(chunks, 1):
-            dt = total_dur * (len(ch) / total_chars)
-            f.write(f"{idx}\n{format_vtt_time(t)} --> {format_vtt_time(t + dt)}\n{ch}\n\n")
-            t += dt
-
-def download_ai_scenes(scenes):
-    os.makedirs("clips", exist_ok=True)
-    imgs = []
-    for idx, prompt in enumerate(scenes[:8]):
-        encoded = urllib.parse.quote(prompt)
-        url = f"{POLLINATIONS_BASE}{encoded}?width=768&height=1344&model=flux&nologo=true&seed={200 + idx}"
+    for attempt in range(1, 4):
         try:
-            r = requests.get(url, timeout=45)
-            if r.status_code == 200 and len(r.content) > 15000 and "image" in r.headers.get("Content-Type", ""):
-                path = f"clips/scene_{idx}.jpg"
-                with open(path, "wb") as f:
-                    f.write(r.content)
-                imgs.append(path)
-        except Exception:
-            continue
-    return imgs
+            resp = requests.get(url, headers=headers, timeout=90)
+            content_type = resp.headers.get("Content-Type", "")
+            if resp.status_code == 200 and content_type.startswith("image/") and len(resp.content) > 5000:
+                with open(filename, "wb") as f:
+                    f.write(resp.content)
+                return
+            print(f"Попытка {attempt}: сервер вернул статус {resp.status_code}, ждём 50 сек...")
+        except requests.RequestException as exc:
+            print(f"Попытка {attempt}: ошибка сети ({exc}), ждём 50 сек...")
+        time.sleep(50)
 
-def download_stock_videos(keywords):
-    os.makedirs("clips", exist_ok=True)
-    paths = []
-    search_list = list(keywords) + ["winter forest", "campfire", "night snow"]
-    for kw in search_list:
-        if len(paths) >= 6:
-            break
-        r = requests.get(
-            PIXABAY_ENDPOINT,
-            params={"key": PIXABAY_API_KEY, "q": kw, "per_page": 5},
-            timeout=20,
-        )
-        if r.status_code != 200:
-            continue
-        for hit in r.json().get("hits", []):
-            videos = hit.get("videos", {})
-            vid_url = videos.get("medium", {}).get("url") or videos.get("large", {}).get("url")
-            if not vid_url:
-                continue
-            out = f"clips/clip_{len(paths)}.mp4"
-            v_data = requests.get(vid_url, timeout=40).content
-            if len(v_data) > 50000:
-                with open(out, "wb") as f:
-                    f.write(v_data)
-                paths.append(out)
-                break
-    return paths
-
-def build_video():
-    ensure_tools()
-    data = generate_script(TOPIC, LANG)
-    script = re.sub(r"\s+", " ", data["script"]).strip()
-    title = data.get("title", TOPIC)
-    scenes = data.get("scenes") or []
-    keywords = data.get("keywords") or ["winter forest", "campfire", "night sky", "snow"]
-
-    with open("metadata.txt", "w", encoding="utf-8") as f:
-        f.write(f"TITLE:\n{title}\n\nSCRIPT:\n{script}\n")
-
-    create_voice(script, LANG)
-
-    dur_out = subprocess.check_output(
-        [
-            "ffprobe", "-v", "error",
-            "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            "voice.mp3",
-        ]
-    ).decode().strip()
-    voice_dur = float(dur_out)
-    total_dur = voice_dur + 0.3
-
-    create_center_subs(script, voice_dur)
-
-    ai_imgs = download_ai_scenes(scenes)
-    parts = []
-    if len(ai_imgs) >= 4:
-        part_dur = total_dur / len(ai_imgs)
-        frames = int(part_dur * 30) + 5
-        for idx, img in enumerate(ai_imgs):
-            part_name = f"clips/part_{idx}.mp4"
-            zoom_expr = "min(zoom+0.0012,1.15)" if idx % 2 == 0 else "max(1.15-0.0012*on,1.0)"
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-i", img,
-                    "-vf",
-                    f"scale=1280:2276:force_original_aspect_ratio=increase,crop=1280:2276,zoompan=z='{zoom_expr}':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=30,setsar=1",
-                    "-t", f"{part_dur:.2f}",
-                    "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
-                    "-an", part_name,
-                ],
-                check=True,
-            )
-            parts.append(part_name)
-    else:
-        clips = download_stock_videos(keywords)
-        if not clips:
-            raise RuntimeError("No visuals downloaded")
-        part_dur = total_dur / len(clips)
-        for idx, clip in enumerate(clips):
-            part_name = f"clips/part_{idx}.mp4"
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-stream_loop", "-1", "-i", clip,
-                    "-t", f"{part_dur:.2f}",
-                    "-vf", "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,fps=30",
-                    "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
-                    "-an", part_name,
-                ],
-                check=True,
-            )
-            parts.append(part_name)
-
-    with open("clips/list.txt", "w", encoding="utf-8") as f:
-        for p in parts:
-            f.write(f"file '{os.path.abspath(p)}'\n")
-
+    # Запасной фон, если сервер картинок временно перегружен
     subprocess.run(
-        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "clips/list.txt", "-c", "copy", "bg.mp4"],
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1e293b:s=576x1024:d=1",
+            "-frames:v",
+            "1",
+            filename,
+        ],
         check=True,
     )
 
-    style = "FontName=Arial,FontSize=21,Bold=1,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=3,Shadow=1,Alignment=5"
-    sub_res = subprocess.run(
-        [
-            "ffmpeg", "-y", "-i", "bg.mp4", "-i", "voice.mp3",
-            "-vf", f"subtitles=subs.vtt:force_style='{style}'",
-            "-c:v", "libx264", "-preset", "fast",
-            "-c:a", "aac", "-b:a", "192k",
-            "-shortest", "final_short.mp4",
-        ],
-        check=False,
-    )
-    if sub_res.returncode != 0:
+
+async def synthesize_scene_audio(text, audio_file):
+    communicate = edge_tts.Communicate(text, "ru-RU-DmitryNeural", rate="+10%")
+    await communicate.save(audio_file)
+
+
+def get_duration(media_file):
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        media_file,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return float(res.stdout.strip())
+
+
+def format_srt_time(seconds):
+    ms = int(round(seconds * 1000))
+    hours = ms // 3600000
+    ms %= 3600000
+    minutes = ms // 60000
+    ms %= 60000
+    secs = ms // 1000
+    ms %= 1000
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}"
+
+
+def write_srt(scenes_with_timings, srt_file):
+    entries = []
+    idx = 1
+    for text, start, end in scenes_with_timings:
+        words = text.split()
+        if not words:
+            continue
+        chunks = [" ".join(words[i : i + 4]) for i in range(0, len(words), 4)]
+        step = (end - start) / len(chunks)
+        for j, chunk in enumerate(chunks):
+            c_start = start + j * step
+            c_end = end if j == len(chunks) - 1 else start + (j + 1) * step
+            entries.append(
+                f"{idx}\n{format_srt_time(c_start)} --> {format_srt_time(c_end)}\n{chunk}\n"
+            )
+            idx += 1
+
+    with open(srt_file, "w", encoding="utf-8") as f:
+        f.write("\n".join(entries))
+
+
+def build_video(scenes, output_file):
+    clip_files = []
+    audio_files = []
+    timings = []
+    current_time = 0.0
+
+    for i, scene in enumerate(scenes):
+        img_file = f"scene_{i}.jpg"
+        aud_file = f"voice_{i}.mp3"
+        clip_file = f"clip_{i}.mp4"
+
+        asyncio.run(synthesize_scene_audio(scene["text"], aud_file))
+        dur = get_duration(aud_file)
+        timings.append((scene["text"], current_time, current_time + dur))
+        current_time += dur
+        audio_files.append(aud_file)
+
+        frames = max(1, int(round(dur * 30)))
+        vf = (
+            f"scale=1080:1920:force_original_aspect_ratio=increase,"
+            f"crop=1080:1920,"
+            f"zoompan=z='min(zoom+0.001,1.12)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=30"
+        )
         subprocess.run(
             [
-                "ffmpeg", "-y", "-i", "bg.mp4", "-i", "voice.mp3",
-                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-                "-shortest", "final_short.mp4",
+                "ffmpeg",
+                "-y",
+                "-i",
+                img_file,
+                "-vf",
+                vf,
+                "-c:v",
+                "libx264",
+                "-t",
+                f"{dur:.3f}",
+                "-pix_fmt",
+                "yuv420p",
+                clip_file,
             ],
             check=True,
         )
-    print("DONE! Video created: final_short.mp4")
+        clip_files.append(clip_file)
+
+    with open("clips.txt", "w", encoding="utf-8") as f:
+        for c in clip_files:
+            f.write(f"file '{c}'\n")
+
+    with open("audios.txt", "w", encoding="utf-8") as f:
+        for a in audio_files:
+            f.write(f"file '{a}'\n")
+
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "clips.txt", "-c", "copy", "raw_video.mp4"],
+        check=True,
+    )
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "audios.txt", "-c", "copy", "full_voice.mp3"],
+        check=True,
+    )
+
+    write_srt(timings, "subs.srt")
+
+    subtitle_style = (
+        "FontName=DejaVu Sans,Alignment=2,MarginV=85,Fontsize=15,"
+        "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=2,Bold=1"
+    )
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            "raw_video.mp4",
+            "-i",
+            "full_voice.mp3",
+            "-vf",
+            f"subtitles=subs.srt:force_style='{subtitle_style}'",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            output_file,
+        ],
+        check=True,
+    )
+
+
+def main():
+    scenes = generate_script()
+    for i, scene in enumerate(scenes):
+        print(f"Генерация кадра {i + 1}/{len(scenes)}...")
+        download_image(scene["image_prompt"], f"scene_{i}.jpg")
+        if i < len(scenes) - 1:
+            time.sleep(47)
+
+    build_video(scenes, "final_short.mp4")
+    print("Готово! Видео сохранено в final_short.mp4")
+
 
 if __name__ == "__main__":
-    build_video()
+    main()
