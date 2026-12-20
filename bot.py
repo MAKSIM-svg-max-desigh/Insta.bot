@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import subprocess
 import time
 import urllib.parse
@@ -8,7 +9,17 @@ import edge_tts
 import requests
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
-GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_BASE = "https://api.groq.com" + "/openai/v1"
+GROQ_MODELS_URL = f"{GROQ_BASE}/models"
+GROQ_CHAT_URL = f"{GROQ_BASE}/chat/completions"
+
+PREFERRED_MODELS = [
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "qwen/qwen3.8-27b",
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+]
 
 PROMPT = """
 Придумай сценарий для вертикального YouTube Shorts (45-60 секунд) в стиле интерактивного мультяшного сериала от 2-го лица («Ты...»).
@@ -18,7 +29,7 @@ PROMPT = """
 3. Внезапное сообщение или звонок, который всё усложняет.
 4. Жёсткий лимит времени и выбор в конце: «Пиши в комментариях: [Вариант 1] или [Вариант 2]. Как решит большинство — так и будет во второй части».
 
-Верни ответ СТРОГО в формате JSON без markdown-обёрток:
+Верни ответ СТРОГО в формате JSON без markdown-обёрток и пояснений:
 {
   "scenes": [
     {
@@ -31,6 +42,26 @@ PROMPT = """
 """
 
 
+def get_ordered_models(headers):
+    resp = requests.get(GROQ_MODELS_URL, headers=headers, timeout=30)
+    if not resp.ok:
+        raise RuntimeError(f"Не удалось получить список моделей Groq ({resp.status_code}): {resp.text}")
+
+    all_ids = [m["id"] for m in resp.json().get("data", []) if "id" in m]
+    skip_words = ("whisper", "guard", "orpheus", "embed", "tts", "vision")
+    chat_models = [m for m in all_ids if not any(w in m.lower() for w in skip_words)]
+
+    print(f"Доступные текстовые модели Groq: {chat_models}")
+    if not chat_models:
+        raise RuntimeError(f"Нет доступных текстовых моделей для этого ключа. Полный список: {all_ids}")
+
+    ordered = [m for m in PREFERRED_MODELS if m in chat_models]
+    for m in chat_models:
+        if m not in ordered:
+            ordered.append(m)
+    return ordered
+
+
 def generate_script():
     if not GROQ_API_KEY:
         raise RuntimeError("Не задан секрет GROQ_API_KEY в настройках репозитория.")
@@ -39,26 +70,57 @@ def generate_script():
         "Authorization": f"Bearer {GROQ_API_KEY}",
         "Content-Type": "application/json",
     }
-    payload = {
-        "model": "llama-3.3-70b-versatile",
-        "messages": [{"role": "user", "content": PROMPT}],
-        "response_format": {"type": "json_object"},
-        "temperature": 0.85,
-    }
-    resp = requests.post(GROQ_URL, headers=headers, json=payload, timeout=60)
-    if not resp.ok:
-        raise RuntimeError(f"Ошибка Groq API ({resp.status_code}): {resp.text}")
+    models = get_ordered_models(headers)
+    last_error = None
 
-    content = resp.json()["choices"][0]["message"]["content"]
-    scenes = json.loads(content).get("scenes", [])
-    if not scenes:
-        raise RuntimeError("Groq вернул пустой список сцен.")
-    return scenes[:5]
+    for model_id in models:
+        print(f"Пробуем модель: {model_id}")
+        payload = {
+            "model": model_id,
+            "messages": [{"role": "user", "content": PROMPT}],
+            "response_format": {"type": "json_object"},
+            "temperature": 0.85,
+        }
+        resp = requests.post(GROQ_CHAT_URL, headers=headers, json=payload, timeout=60)
+
+        if resp.status_code == 400 and "response_format" in resp.text:
+            payload.pop("response_format", None)
+            resp = requests.post(GROQ_CHAT_URL, headers=headers, json=payload, timeout=60)
+
+        if not resp.ok:
+            last_error = f"Модель {model_id} вернула {resp.status_code}: {resp.text}"
+            print(last_error)
+            continue
+
+        content = resp.json()["choices"][0]["message"]["content"]
+        clean_content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+        match = re.search(r"\{.*\}", clean_content, re.DOTALL)
+        if not match:
+            last_error = f"Модель {model_id} вернула ответ не в формате JSON: {clean_content[:200]}"
+            print(last_error)
+            continue
+
+        try:
+            scenes = json.loads(match.group(0)).get("scenes", [])
+        except json.JSONDecodeError as exc:
+            last_error = f"Ошибка разбора JSON от {model_id}: {exc}"
+            print(last_error)
+            continue
+
+        valid_scenes = [
+            s for s in scenes
+            if isinstance(s, dict) and s.get("text") and s.get("image_prompt")
+        ]
+        if valid_scenes:
+            return valid_scenes[:5]
+
+    raise RuntimeError(f"Ни одна модель Groq не смогла сгенерировать сценарий. Последняя ошибка: {last_error}")
 
 
 def download_image(prompt, filename):
     encoded = urllib.parse.quote(prompt)
-    url = f"https://image.pollinations.ai/prompt/{encoded}?width=576&height=1024&nologo=true&seed={int(time.time())}"
+    img_base = "https://image.pollinations.ai" + "/prompt/"
+    url = f"{img_base}{encoded}?width=576&height=1024&nologo=true&seed={int(time.time())}"
     headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"}
 
     for attempt in range(1, 4):
@@ -69,12 +131,11 @@ def download_image(prompt, filename):
                 with open(filename, "wb") as f:
                     f.write(resp.content)
                 return
-            print(f"Попытка {attempt}: сервер вернул статус {resp.status_code}, ждём 50 сек...")
+            print(f"Попытка {attempt}: сервер картинок вернул статус {resp.status_code}, ждём 50 сек...")
         except requests.RequestException as exc:
             print(f"Попытка {attempt}: ошибка сети ({exc}), ждём 50 сек...")
         time.sleep(50)
 
-    # Запасной фон, если сервер картинок временно перегружен
     subprocess.run(
         [
             "ffmpeg",
