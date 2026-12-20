@@ -9,7 +9,7 @@ import requests
 
 GROQ_API_KEY = os.environ["GROQ_API_KEY"]
 PIXABAY_API_KEY = os.environ["PIXABAY_API_KEY"]
-TOPIC = os.environ.get("VIDEO_TOPIC") or "Как выжить ночью в зимнем лесу без спичек"
+TOPIC = os.environ.get("VIDEO_TOPIC") or "Как выжить ночью в зимнем лесу и не замёрзнуть"
 LANG = os.environ.get("VIDEO_LANG") or "ru"
 
 GROQ_BASE = "".join(["ht", "tps:/", "/api.", "groq", ".com", "/openai/v1"])
@@ -17,8 +17,8 @@ PIXABAY_ENDPOINT = "".join(["ht", "tps:/", "/pixabay", ".com", "/api/videos/"])
 POLLINATIONS_BASE = "".join(["ht", "tps:/", "/image.", "pollinations", ".ai/prompt/"])
 TORCH_CPU_URL = "".join(["ht", "tps:/", "/download.", "pytorch", ".org/whl/cpu"])
 
-def ensure_ffmpeg():
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "static-ffmpeg"], check=True)
+def ensure_tools():
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", "edge-tts", "static-ffmpeg"], check=True)
     import static_ffmpeg
     static_ffmpeg.add_paths()
 
@@ -47,18 +47,24 @@ def get_working_models():
 
 def generate_script(topic, lang):
     lang_instruction = (
-        "Write the voiceover script and title in Russian using engaging, dynamic storytelling like a popular survival/facts YouTube Shorts narrator."
+        "Write in Russian in the exact fast-paced storytelling style of the YouTube Shorts channel 'Записки Серёги'."
         if lang == "ru"
-        else "Write the voiceover script and title in English using dynamic Shorts storytelling."
+        else "Write in English in a fast-paced 3D animated survival/science Shorts style."
     )
-    prompt = f"""You are a viral YouTube Shorts & Instagram Reels creator (like Zack D. Films).
+    prompt = f"""You are a viral YouTube Shorts creator making 3D animated survival & science stories about a recurring character named Серёга (Serega).
 Topic: {topic}
 {lang_instruction}
-Return ONLY a valid JSON object (no extra text) with keys:
+
+Follow this exact narrative structure:
+1. HOOK (first 2 sentences): Address the viewer directly ("Если ты..."), state the danger and a tight time limit, then introduce Серёга.
+2. STEP-BY-STEP SURVIVAL / SCIENCE LOOP: Describe 4-5 concrete actions Серёга takes. For EVERY action, explain the simple physics, biology, or engineering reason why it works or why a common mistake is dangerous.
+3. TWIST & PUNCHLINE: Resolve the crisis at dawn/end and finish with one witty, ironic closing sentence about Серёга.
+
+Return ONLY a valid JSON object with keys:
 - "title": catchy short title with 3 hashtags
-- "script": punchy, fast-paced 30-40 second narration text (plain spoken words only, no emojis, no markdown, write numbers as words so TTS reads them naturally)
-- "scenes": list of 5 detailed English image prompts describing 3D stylized cartoon animation scenes matching the story (e.g. "3D stylized cartoon character in a snowy pine forest at twilight, dramatic lighting, vertical 9:16")
-- "keywords": list of 4 short English search queries (1-2 words) as backup stock video queries."""
+- "script": energetic 45-55 second narration text (110-140 words, plain spoken words only, no emojis, no markdown, write all numbers as words so TTS reads them naturally)
+- "scenes": list of 8 detailed English image prompts for 3D stylized cartoon animation scenes matching each stage of the story. Every prompt MUST feature the exact same character design: "3D stylized cartoon young man wearing a brown knit beanie hat, yellow puffer jacket, black sweatpants with white side stripes, brown boots, and a dark backpack", vertical 9:16 framing, dramatic cinematic lighting.
+- "keywords": list of 4 short English backup video search queries."""
 
     last_err = None
     for model_id in get_working_models():
@@ -73,7 +79,7 @@ Return ONLY a valid JSON object (no extra text) with keys:
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.75,
             },
-            timeout=30,
+            timeout=35,
         )
         if resp.status_code == 200:
             content = resp.json()["choices"][0]["message"]["content"]
@@ -84,65 +90,77 @@ Return ONLY a valid JSON object (no extra text) with keys:
     raise RuntimeError(f"Groq failed: {last_err}")
 
 def create_voice(script, lang):
-    try:
-        print("Generating expressive neural voice via Silero TTS...")
-        subprocess.run(
-            [sys.executable, "-m", "pip", "install", "-q", "omegaconf", "numpy", "torch", "--extra-index-url", TORCH_CPU_URL],
-            check=True,
-        )
-        import torch
-        import numpy as np
-
-        lang_code = "ru" if lang == "ru" else "en"
-        speaker_model = "v4_ru" if lang == "ru" else "v3_en"
-        speaker_name = "aidar" if lang == "ru" else "en_0"
-
-        model, _ = torch.hub.load(
-            repo_or_dir="snakers4/silero-models",
-            model="silero_tts",
-            language=lang_code,
-            speaker=speaker_model,
-            trust_repo=True,
-        )
-        model.to(torch.device("cpu"))
-
-        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", script) if s.strip()]
-        chunks, buf = [], ""
-        for s in sentences:
-            if len(buf) + len(s) < 600:
-                buf = (buf + " " + s).strip()
-            else:
-                if buf:
-                    chunks.append(buf)
-                buf = s
-        if buf:
-            chunks.append(buf)
-
-        audio_parts = []
-        for ch in chunks:
-            wav_tensor = model.apply_tts(text=ch, speaker=speaker_name, sample_rate=48000)
-            audio_parts.append(wav_tensor.numpy())
-
-        full_audio = np.concatenate(audio_parts)
-        pcm = np.int16(np.clip(full_audio, -1.0, 1.0) * 32767)
-        with wave.open("raw_voice.wav", "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(48000)
-            wf.writeframes(pcm.tobytes())
-
-        subprocess.run(
-            ["ffmpeg", "-y", "-i", "raw_voice.wav", "-filter:a", "atempo=1.08", "-b:a", "192k", "voice.mp3"],
-            check=True,
-        )
+    voice = "ru-RU-DmitryNeural" if lang == "ru" else "en-US-ChristopherNeural"
+    res = subprocess.run(
+        [
+            "edge-tts",
+            "--voice", voice,
+            "--rate=+12%",
+            "--text", script,
+            "--write-media", "voice.mp3",
+        ],
+        check=False,
+    )
+    if res.returncode == 0 and os.path.exists("voice.mp3") and os.path.getsize("voice.mp3") > 2000:
+        print("Voice generated via Edge-TTS DmitryNeural!")
         return
-    except Exception as e:
-        print("Silero TTS fallback:", e)
 
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "gTTS"], check=True)
-    from gtts import gTTS
-    tts = gTTS(text=script, lang="ru" if lang == "ru" else "en", slow=False)
-    tts.save("voice.mp3")
+    print("Using Silero TTS v5 neural voice...")
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "-q", "omegaconf", "numpy", "torch", "--extra-index-url", TORCH_CPU_URL],
+        check=True,
+    )
+    import torch
+    import numpy as np
+
+    lang_code = "ru" if lang == "ru" else "en"
+    speaker_model = "v5_ru" if lang == "ru" else "v3_en"
+    speaker_name = "aidar" if lang == "ru" else "en_0"
+
+    model, _ = torch.hub.load(
+        repo_or_dir="snakers4/silero-models",
+        model="silero_tts",
+        language=lang_code,
+        speaker=speaker_model,
+        trust_repo=True,
+    )
+    model.to(torch.device("cpu"))
+
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", script) if s.strip()]
+    chunks, buf = [], ""
+    for s in sentences:
+        if len(buf) + len(s) < 550:
+            buf = (buf + " " + s).strip()
+        else:
+            if buf:
+                chunks.append(buf)
+            buf = s
+    if buf:
+        chunks.append(buf)
+
+    audio_parts = []
+    for ch in chunks:
+        if lang == "ru":
+            wav_tensor = model.apply_tts(
+                text=ch, speaker=speaker_name, sample_rate=48000,
+                put_accent=True, put_yo=True, put_stress_homo=True, put_yo_homo=True
+            )
+        else:
+            wav_tensor = model.apply_tts(text=ch, speaker=speaker_name, sample_rate=48000)
+        audio_parts.append(wav_tensor.numpy())
+
+    full_audio = np.concatenate(audio_parts)
+    pcm = np.int16(np.clip(full_audio, -1.0, 1.0) * 32767)
+    with wave.open("raw_voice.wav", "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(48000)
+        wf.writeframes(pcm.tobytes())
+
+    subprocess.run(
+        ["ffmpeg", "-y", "-i", "raw_voice.wav", "-filter:a", "atempo=1.10", "-b:a", "192k", "voice.mp3"],
+        check=True,
+    )
 
 def format_vtt_time(sec):
     h = int(sec // 3600)
@@ -168,9 +186,9 @@ def create_center_subs(script, total_dur):
 def download_ai_scenes(scenes):
     os.makedirs("clips", exist_ok=True)
     imgs = []
-    for idx, prompt in enumerate(scenes[:5]):
+    for idx, prompt in enumerate(scenes[:8]):
         encoded = urllib.parse.quote(prompt)
-        url = f"{POLLINATIONS_BASE}{encoded}?width=768&height=1344&model=flux&nologo=true&seed={100 + idx}"
+        url = f"{POLLINATIONS_BASE}{encoded}?width=768&height=1344&model=flux&nologo=true&seed={200 + idx}"
         try:
             r = requests.get(url, timeout=45)
             if r.status_code == 200 and len(r.content) > 15000 and "image" in r.headers.get("Content-Type", ""):
@@ -185,9 +203,9 @@ def download_ai_scenes(scenes):
 def download_stock_videos(keywords):
     os.makedirs("clips", exist_ok=True)
     paths = []
-    search_list = list(keywords) + ["winter forest", "night nature", "abstract"]
+    search_list = list(keywords) + ["winter forest", "campfire", "night snow"]
     for kw in search_list:
-        if len(paths) >= 4:
+        if len(paths) >= 6:
             break
         r = requests.get(
             PIXABAY_ENDPOINT,
@@ -211,7 +229,7 @@ def download_stock_videos(keywords):
     return paths
 
 def build_video():
-    ensure_ffmpeg()
+    ensure_tools()
     data = generate_script(TOPIC, LANG)
     script = re.sub(r"\s+", " ", data["script"]).strip()
     title = data.get("title", TOPIC)
@@ -232,22 +250,23 @@ def build_video():
         ]
     ).decode().strip()
     voice_dur = float(dur_out)
-    total_dur = voice_dur + 0.4
+    total_dur = voice_dur + 0.3
 
     create_center_subs(script, voice_dur)
 
     ai_imgs = download_ai_scenes(scenes)
     parts = []
-    if len(ai_imgs) >= 3:
+    if len(ai_imgs) >= 4:
         part_dur = total_dur / len(ai_imgs)
         frames = int(part_dur * 30) + 5
         for idx, img in enumerate(ai_imgs):
             part_name = f"clips/part_{idx}.mp4"
+            zoom_expr = "min(zoom+0.0012,1.15)" if idx % 2 == 0 else "max(1.15-0.0012*on,1.0)"
             subprocess.run(
                 [
                     "ffmpeg", "-y", "-i", img,
                     "-vf",
-                    f"scale=1280:2276:force_original_aspect_ratio=increase,crop=1280:2276,zoompan=z='min(zoom+0.0008,1.12)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=30,setsar=1",
+                    f"scale=1280:2276:force_original_aspect_ratio=increase,crop=1280:2276,zoompan=z='{zoom_expr}':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=30,setsar=1",
                     "-t", f"{part_dur:.2f}",
                     "-c:v", "libx264", "-preset", "fast", "-pix_fmt", "yuv420p",
                     "-an", part_name,
